@@ -1,0 +1,321 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>PIXEL TANKS</title>
+<style>
+  :root { color-scheme: dark; }
+  * { box-sizing: border-box; }
+  body {
+    margin: 0; min-height: 100vh; display: flex; flex-direction: column;
+    align-items: center; justify-content: center;
+    background: #0b0e14; color: #dfe6f3;
+    font-family: "Menlo", "Consolas", "Courier New", monospace;
+  }
+  h1 {
+    font-size: 28px; letter-spacing: 6px; margin: 0 0 4px;
+    color: #ffd94a; text-shadow: 0 0 12px rgba(255, 217, 74, .5);
+  }
+  .sub { color: #6b7994; font-size: 12px; margin-bottom: 24px; }
+  .menu {
+    display: flex; flex-direction: column; gap: 12px; width: 320px;
+    background: #121826; border: 2px solid #2a3244; border-radius: 8px;
+    padding: 24px;
+  }
+  .menu label { font-size: 11px; color: #8fa0bd; letter-spacing: 1px; }
+  .menu input {
+    width: 100%; padding: 10px; font: inherit; font-size: 14px;
+    background: #0b0e14; color: #dfe6f3;
+    border: 1px solid #2a3244; border-radius: 4px; outline: none;
+  }
+  .menu input:focus { border-color: #ffd94a; }
+  .menu button {
+    padding: 12px; font: inherit; font-size: 14px; font-weight: bold;
+    letter-spacing: 2px; cursor: pointer; border: none; border-radius: 4px;
+    background: #ffd94a; color: #14161c;
+  }
+  .menu button:hover { background: #ffe680; }
+  .err { color: #ff5c5c; font-size: 12px; line-height: 1.5; }
+  .hint { color: #6b7994; font-size: 11px; line-height: 1.6; }
+  .game { position: relative; }
+  canvas {
+    image-rendering: pixelated; border: 2px solid #2a3244; border-radius: 4px;
+    max-width: calc(100vw - 24px); height: auto; display: block;
+  }
+  .hud {
+    display: flex; gap: 10px; flex-wrap: wrap; margin-top: 10px;
+    font-size: 13px;
+  }
+  .chip {
+    padding: 4px 10px; border-radius: 4px; background: #121826;
+    border: 1px solid #2a3244;
+  }
+  .chip.me { border-width: 2px; }
+  .keys { color: #6b7994; font-size: 11px; margin-top: 8px; }
+  .overlay {
+    position: absolute; inset: 0; display: flex; align-items: center;
+    justify-content: center; background: rgba(11, 14, 20, .65);
+    font-size: 18px; font-weight: bold; letter-spacing: 2px;
+    color: #ff5c5c; text-shadow: 0 0 10px rgba(255, 92, 92, .6);
+  }
+</style>
+</head>
+<body>
+<div id="root"></div>
+<script src="https://unpkg.com/react@18/umd/react.production.min.js"></script>
+<script src="https://unpkg.com/react-dom@18/umd/react-dom.production.min.js"></script>
+<script src="https://unpkg.com/htm@3.1.1/dist/htm.umd.js"></script>
+<script>
+const { useState, useRef, useEffect, useCallback } = React;
+const html = htm.bind(React.createElement);
+
+const WS_PORT = 35557;
+const CELL = 14;
+const COLORS = ["#ffd94a", "#4ad1ff", "#6dff6d", "#ff6de0", "#ff5c5c", "#8f9dff"];
+const SPELL = {
+  S: { g: "↯", c: "#ffd94a" },   // speed
+  H: { g: "✚", c: "#6dff6d" },   // heal
+  P: { g: "◈", c: "#4ad1ff" },   // shield
+  R: { g: "✹", c: "#ff9d4a" },   // rapid
+  T: { g: "Ξ", c: "#ff6de0" },   // triple
+};
+const colorOf = id => COLORS[(id - 1) % COLORS.length];
+
+function App() {
+  const [phase, setPhase] = useState("menu");
+  const [name, setName] = useState(localStorage.getItem("tankName") || "");
+  const [server, setServer] = useState(
+    localStorage.getItem("tankServer") ||
+    (location.protocol === "http:" && location.hostname ? location.hostname : ""));
+  const [err, setErr] = useState("");
+  const [hudTanks, setHudTanks] = useState([]);
+  const [myId, setMyId] = useState(null);
+  const mapRef = useRef(null);
+  const stateRef = useRef({ tanks: [], bullets: [], spells: [] });
+  const wsRef = useRef(null);
+  const canvasRef = useRef(null);
+
+  const connect = useCallback(() => {
+    const target = server.trim();
+    const who = name.trim();
+    if (!who || !target) { setErr("Enter your name and the host IP."); return; }
+    localStorage.setItem("tankName", who);
+    localStorage.setItem("tankServer", target);
+    setErr("Connecting…");
+    // accept "ip" or "ip:wsport"; when this page is served by the host
+    // (http://IP:35556) the websocket is one port up from the page itself
+    let hostPart = target, portPart = WS_PORT;
+    if (target.includes(":")) {
+      const i = target.lastIndexOf(":");
+      hostPart = target.slice(0, i);
+      portPart = Number(target.slice(i + 1)) || WS_PORT;
+    } else if (location.protocol === "http:" && location.port &&
+               hostPart === location.hostname) {
+      portPart = Number(location.port) + 1;
+    }
+    let ws;
+    try { ws = new WebSocket("ws://" + hostPart + ":" + portPart); }
+    catch (e) { setErr("Could not open a connection: " + e.message); return; }
+    wsRef.current = ws;
+    let opened = false;
+    ws.onopen = () => {
+      opened = true;
+      ws.send(JSON.stringify({ t: "join", name: who }));
+    };
+    ws.onmessage = ev => {
+      const msg = JSON.parse(ev.data);
+      if (msg.t === "welcome") {
+        mapRef.current = msg.map;
+        setMyId(msg.id);
+        setErr("");
+        setPhase("playing");
+      } else if (msg.t === "state") {
+        stateRef.current = msg;
+        setHudTanks(msg.tanks);
+      }
+    };
+    ws.onclose = () => {
+      setPhase("menu");
+      setErr(opened
+        ? "Disconnected from the host."
+        : "Could not reach " + target + ". Check: host game running? same " +
+          "Wi-Fi? If this page is https:// your browser blocks local " +
+          "connections — open the http://HOST-IP:35556 version instead, " +
+          "or allow “insecure content” for this site in " +
+          "Chrome site settings.");
+    };
+  }, [name, server]);
+
+  // keyboard -> server
+  useEffect(() => {
+    if (phase !== "playing") return;
+    const KEYS = {
+      ArrowUp: "u", KeyW: "u", ArrowDown: "d", KeyS: "d",
+      ArrowLeft: "l", KeyA: "l", ArrowRight: "r", KeyD: "r", Space: "f",
+    };
+    const BYNAME = {
+      ArrowUp: "u", w: "u", W: "u", ArrowDown: "d", s: "d", S: "d",
+      ArrowLeft: "l", a: "l", A: "l", ArrowRight: "r", d: "r", D: "r",
+      " ": "f",
+    };
+    const keyOf = e => KEYS[e.code] || BYNAME[e.key];
+    const pressed = new Set();
+    const send = k => {
+      const ws = wsRef.current;
+      if (ws && ws.readyState === 1) ws.send(JSON.stringify({ t: "in", k }));
+    };
+    const kd = e => {
+      const k = keyOf(e);
+      if (!k) return;
+      e.preventDefault();
+      if (!pressed.has(k)) { pressed.add(k); send(k); }
+    };
+    const ku = e => {
+      const k = keyOf(e);
+      if (k) { e.preventDefault(); pressed.delete(k); }
+    };
+    const iv = setInterval(() => {
+      for (const k of ["u", "d", "l", "r"])
+        if (pressed.has(k)) { send(k); break; }
+      if (pressed.has("f")) send("f");
+    }, 55);
+    window.addEventListener("keydown", kd);
+    window.addEventListener("keyup", ku);
+    return () => {
+      clearInterval(iv);
+      window.removeEventListener("keydown", kd);
+      window.removeEventListener("keyup", ku);
+    };
+  }, [phase]);
+
+  // canvas render loop
+  useEffect(() => {
+    if (phase !== "playing") return;
+    const cv = canvasRef.current;
+    const ctx = cv.getContext("2d");
+    let raf;
+    const draw = () => {
+      const map = mapRef.current, st = stateRef.current;
+      const W = map[0].length, H = map.length;
+      cv.width = W * CELL; cv.height = H * CELL;
+      ctx.fillStyle = "#0e1420";
+      ctx.fillRect(0, 0, cv.width, cv.height);
+
+      for (let y = 0; y < H; y++)
+        for (let x = 0; x < W; x++)
+          if (map[y][x] === "#") {
+            ctx.fillStyle = "#2a3244";
+            ctx.fillRect(x * CELL, y * CELL, CELL, CELL);
+            ctx.fillStyle = "#3a465e";
+            ctx.fillRect(x * CELL, y * CELL, CELL, 3);
+          }
+
+      ctx.textAlign = "center";
+      ctx.textBaseline = "middle";
+      ctx.font = "bold " + (CELL - 1) + "px monospace";
+      for (const [sx, sy, sk] of st.spells || []) {
+        const sp = SPELL[sk];
+        if (!sp) continue;
+        ctx.shadowColor = sp.c; ctx.shadowBlur = 8;
+        ctx.fillStyle = sp.c;
+        ctx.fillText(sp.g, sx * CELL + CELL / 2, sy * CELL + CELL / 2 + 1);
+        ctx.shadowBlur = 0;
+      }
+
+      ctx.fillStyle = "#fff2b0";
+      for (const [bx, by] of st.bullets || []) {
+        ctx.shadowColor = "#ffd94a"; ctx.shadowBlur = 6;
+        ctx.fillRect(bx * CELL + CELL / 2 - 2, by * CELL + CELL / 2 - 2, 5, 5);
+        ctx.shadowBlur = 0;
+      }
+
+      for (const t of st.tanks || []) {
+        if (!t.a) continue;
+        const px = t.x * CELL, py = t.y * CELL, c = colorOf(t.id);
+        ctx.fillStyle = c;
+        ctx.fillRect(px + 2, py + 2, CELL - 4, CELL - 4);
+        ctx.fillStyle = "#0e1420";
+        ctx.fillRect(px + 5, py + 5, CELL - 10, CELL - 10);
+        ctx.fillStyle = c;
+        const m = CELL / 2, b = 3;
+        if (t.d === "u") ctx.fillRect(px + m - 1, py - b + 2, 3, b + 3);
+        if (t.d === "d") ctx.fillRect(px + m - 1, py + CELL - 5, 3, b + 3);
+        if (t.d === "l") ctx.fillRect(px - b + 2, py + m - 1, b + 3, 3);
+        if (t.d === "r") ctx.fillRect(px + CELL - 5, py + m - 1, b + 3, 3);
+        if ((t.fx || "").includes("P")) {
+          ctx.strokeStyle = "#4ad1ff";
+          ctx.shadowColor = "#4ad1ff"; ctx.shadowBlur = 8;
+          ctx.lineWidth = 1.5;
+          ctx.beginPath();
+          ctx.arc(px + m, py + m, CELL / 2 + 2, 0, Math.PI * 2);
+          ctx.stroke();
+          ctx.shadowBlur = 0;
+        }
+        if (t.id === myId) {
+          ctx.strokeStyle = "rgba(255,255,255,.75)";
+          ctx.lineWidth = 1;
+          ctx.strokeRect(px + .5, py + .5, CELL - 1, CELL - 1);
+        }
+      }
+      raf = requestAnimationFrame(draw);
+    };
+    draw();
+    return () => cancelAnimationFrame(raf);
+  }, [phase, myId]);
+
+  if (phase === "menu") {
+    return html`
+      <h1>PIXEL TANKS</h1>
+      <div class="sub">LAN tank battle — browser edition</div>
+      <div class="menu">
+        <div>
+          <label>YOUR TANK NAME</label>
+          <input value=${name} maxLength="10" autoFocus
+                 onInput=${e => setName(e.target.value)}
+                 onKeyDown=${e => e.key === "Enter" && connect()} />
+        </div>
+        <div>
+          <label>HOST IP (the computer running the game)</label>
+          <input value=${server} placeholder="192.168.1.23"
+                 onInput=${e => setServer(e.target.value)}
+                 onKeyDown=${e => e.key === "Enter" && connect()} />
+        </div>
+        <button onClick=${connect}>JOIN BATTLE</button>
+        ${err && html`<div class="err">${err}</div>`}
+        <div class="hint">
+          The host starts the game with<br/>
+          <b>python3 tanks.py host</b> — it prints the IP to use here.
+        </div>
+      </div>`;
+  }
+
+  const me = hudTanks.find(t => t.id === myId);
+  const ranked = [...hudTanks].sort((a, b) => b.s - a.s);
+  return html`
+    <h1>PIXEL TANKS</h1>
+    <div class="game">
+      <canvas ref=${canvasRef}></canvas>
+      ${me && !me.a && html`<div class="overlay">DESTROYED — RESPAWNING…</div>`}
+    </div>
+    <div class="hud">
+      ${ranked.map(t => html`
+        <span class="chip ${t.id === myId ? "me" : ""}"
+              style=${{ borderColor: colorOf(t.id), color: colorOf(t.id) }}
+              key=${t.id}>
+          ${t.id === myId ? "you" : t.n}
+          ${" " + "♥".repeat(t.hp) + "·".repeat(Math.max(0, 3 - t.hp))}
+          ${(t.fx || "").split("").map(c => SPELL[c] ? SPELL[c].g : "").join("")}
+          ${" " + t.s}
+        </span>`)}
+    </div>
+    <div class="keys">
+      hold ARROWS / WASD to drive · SPACE to fire ·
+      ↯ speed ✚ heal ◈ shield ✹ rapid Ξ triple-shot
+    </div>`;
+}
+
+ReactDOM.createRoot(document.getElementById("root")).render(html`<${App} />`);
+</script>
+</body>
+</html>

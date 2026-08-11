@@ -2,10 +2,11 @@
 """
 PIXEL TANKS — LAN multiplayer terminal tank battle.
 
-  Host a game (server + you play):   python3 tanks.py host --name You
-  Friend joins from LAN (no file needed — the host shows this command):
+  Host + play in your browser:       python3 tanks.py web        (easiest)
+  Host + play in the terminal:       python3 tanks.py host --name You
+  Friends join in a browser:         http://<HOST_IP>:35556
+  Friends join from a terminal (no file needed — the host shows this):
       python3 -c "$(curl -s http://<HOST_IP>:35556)"
-  Or with the file:                  python3 tanks.py join <HOST_IP> --name Friend
   Dedicated server only (no UI):     python3 tanks.py serve
 
 Controls: arrow keys / WASD to turn & move (hold an ARROW key to drive —
@@ -14,15 +15,20 @@ arrows don't trigger the macOS accent popup), SPACE to fire, Q to quit.
 """
 
 import argparse
+import base64
+import hashlib
 import json
 import locale
+import os
 import random
 import socket
+import struct
 import sys
 import threading
 import time
 
-PORT = 35555
+PORT = 35555             # game TCP port; HTTP = PORT+1, WebSocket = PORT+2
+WS_MAGIC = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
 AUTO_JOIN = None  # rewritten automatically when this file is downloaded from a host
 TICK = 1.0 / 30          # server ticks per second
 MOVE_CD = 0.16           # seconds between tank steps (caps hold-key speed)
@@ -73,41 +79,166 @@ def lan_ip():
         s.close()
 
 
+def plain_ip(addr):
+    """'::ffff:192.168.1.5' -> '192.168.1.5' (dual-stack sockets)."""
+    return addr[7:] if addr.startswith("::ffff:") else addr
+
+
 def join_hint(ip, game_port):
     return f'python3 -c "$(curl -s http://{ip}:{game_port + 1})"'
 
 
 def serve_script(game_port):
-    """Serve this very file over HTTP so friends can join with one command,
-    with AUTO_JOIN pointing back at this host."""
+    """HTTP on game_port+1: serves the browser game to browsers and this very
+    file (with AUTO_JOIN stamped) to curl, so friends need nothing."""
     import http.server
 
     try:
         with open(__file__, encoding="utf-8") as fh:
             src = fh.read()
+        here = os.path.dirname(os.path.abspath(__file__))
     except (OSError, NameError):
         return
+    web_page = os.path.join(here, "web", "index.html")
 
     class Handler(http.server.BaseHTTPRequestHandler):
+        def _reply(self, body, ctype):
+            self.send_response(200)
+            self.send_header("Content-Type", ctype)
+            self.send_header("Content-Length", str(len(body)))
+            self.send_header("Access-Control-Allow-Origin", "*")
+            self.end_headers()
+            self.wfile.write(body)
+
         def do_GET(self):
-            ip = self.connection.getsockname()[0]
+            path = self.path.split("?", 1)[0]
+            agent = self.headers.get("User-Agent", "").lower()
+            from_cli = any(t in agent for t in ("curl", "wget", "python"))
+            if path != "/tanks.py" and not (path == "/" and from_cli):
+                try:
+                    with open(web_page, encoding="utf-8") as fh:
+                        self._reply(fh.read().encode(),
+                                    "text/html; charset=utf-8")
+                    return
+                except OSError:
+                    pass          # no web build here -> fall back to script
+            ip = plain_ip(self.connection.getsockname()[0])
             body = src.replace(
                 "AUTO_JOIN = None",
                 f'AUTO_JOIN = ("{ip}", {game_port})', 1).encode()
-            self.send_response(200)
-            self.send_header("Content-Type", "text/x-python; charset=utf-8")
-            self.send_header("Content-Length", str(len(body)))
-            self.end_headers()
-            self.wfile.write(body)
+            self._reply(body, "text/x-python; charset=utf-8")
 
         def log_message(self, *args):
             pass
 
+    class DualStackHTTP(http.server.ThreadingHTTPServer):
+        address_family = socket.AF_INET6
+
+        def server_bind(self):
+            self.socket.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            super().server_bind()
+
     try:
-        httpd = http.server.ThreadingHTTPServer(("0.0.0.0", game_port + 1), Handler)
+        httpd = DualStackHTTP(("::", game_port + 1), Handler)
     except OSError:
-        return
+        try:
+            httpd = http.server.ThreadingHTTPServer(
+                ("0.0.0.0", game_port + 1), Handler)
+        except OSError:
+            return
     threading.Thread(target=httpd.serve_forever, daemon=True).start()
+
+
+# -------------------------------------------------------------- websocket ---
+
+def _recv_exact(conn, n):
+    buf = b""
+    while len(buf) < n:
+        chunk = conn.recv(n - len(buf))
+        if not chunk:
+            return None
+        buf += chunk
+    return buf
+
+
+def ws_handshake(conn):
+    conn.settimeout(10)
+    data = b""
+    while b"\r\n\r\n" not in data:
+        chunk = conn.recv(4096)
+        if not chunk or len(data) > 65536:
+            return False
+        data += chunk
+    key = None
+    for line in data.decode("latin1").split("\r\n"):
+        if ":" in line:
+            name, val = line.split(":", 1)
+            if name.strip().lower() == "sec-websocket-key":
+                key = val.strip()
+    if not key:
+        return False
+    accept = base64.b64encode(
+        hashlib.sha1((key + WS_MAGIC).encode()).digest()).decode()
+    conn.sendall((
+        "HTTP/1.1 101 Switching Protocols\r\n"
+        "Upgrade: websocket\r\nConnection: Upgrade\r\n"
+        f"Sec-WebSocket-Accept: {accept}\r\n\r\n").encode())
+    conn.settimeout(None)
+    return True
+
+
+def ws_frame(opcode, payload):
+    head = bytearray([0x80 | opcode])
+    n = len(payload)
+    if n < 126:
+        head.append(n)
+    elif n < 65536:
+        head.append(126)
+        head += struct.pack(">H", n)
+    else:
+        head.append(127)
+        head += struct.pack(">Q", n)
+    return bytes(head) + payload
+
+
+def ws_recv_text(conn, wlock):
+    """Read frames until a text message, close, or EOF. None = connection over."""
+    while True:
+        hdr = _recv_exact(conn, 2)
+        if hdr is None:
+            return None
+        opcode = hdr[0] & 0x0F
+        masked = hdr[1] & 0x80
+        length = hdr[1] & 0x7F
+        if length == 126:
+            ext = _recv_exact(conn, 2)
+            if ext is None:
+                return None
+            length = struct.unpack(">H", ext)[0]
+        elif length == 127:
+            ext = _recv_exact(conn, 8)
+            if ext is None:
+                return None
+            length = struct.unpack(">Q", ext)[0]
+        if length > 1 << 20:
+            return None
+        mask = _recv_exact(conn, 4) if masked else b""
+        if masked and mask is None:
+            return None
+        payload = _recv_exact(conn, length) if length else b""
+        if payload is None:
+            return None
+        if masked:
+            payload = bytes(c ^ mask[i % 4] for i, c in enumerate(payload))
+        if opcode == 8:                       # close
+            return None
+        if opcode == 9:                       # ping -> pong
+            with wlock:
+                conn.sendall(ws_frame(0x0A, payload))
+            continue
+        if opcode in (1, 2):
+            return payload.decode("utf-8", "replace")
+        # continuation / pong -> ignore
 
 
 # ----------------------------------------------------------------- server ---
@@ -280,8 +411,19 @@ class Game:
 
 def serve(port, ready=None, quiet=False):
     game = Game()
-    clients = {}             # pid -> socket
+    clients = {}             # pid -> send(str) callable
     clients_lock = threading.Lock()
+
+    def register(pid, send):
+        with clients_lock:
+            clients[pid] = send
+
+    def unregister(pid):
+        with clients_lock:
+            clients.pop(pid, None)
+        game.remove_tank(pid)
+        if not quiet:
+            print(f"[-] player {pid} left")
 
     def client_thread(conn, addr):
         pid = None
@@ -293,10 +435,10 @@ def serve(port, ready=None, quiet=False):
             pid = game.add_tank(name)
             conn.sendall((json.dumps(
                 {"t": "welcome", "id": pid, "map": MAP}) + "\n").encode())
-            with clients_lock:
-                clients[pid] = conn
+            register(pid, lambda s: conn.sendall((s + "\n").encode()))
             if not quiet:
-                print(f"[+] {name} joined from {addr[0]} (player {pid})")
+                print(f"[+] {name} joined from {plain_ip(addr[0])} "
+                      f"(player {pid})")
             conn.settimeout(None)
             for line in f:
                 line = line.strip()
@@ -309,56 +451,107 @@ def serve(port, ready=None, quiet=False):
             pass
         finally:
             if pid is not None:
-                with clients_lock:
-                    clients.pop(pid, None)
-                game.remove_tank(pid)
-                if not quiet:
-                    print(f"[-] player {pid} left")
+                unregister(pid)
             try:
                 conn.close()
             except OSError:
                 pass
 
-    def accept_loop(srv):
+    def ws_client_thread(conn, addr):
+        pid = None
+        wlock = threading.Lock()
+        try:
+            if not ws_handshake(conn):
+                return
+
+            def send(s):
+                data = ws_frame(0x01, s.encode())
+                with wlock:
+                    conn.sendall(data)
+
+            hello_raw = ws_recv_text(conn, wlock)
+            if hello_raw is None:
+                return
+            hello = json.loads(hello_raw)
+            name = str(hello.get("name", "web"))
+            pid = game.add_tank(name)
+            send(json.dumps({"t": "welcome", "id": pid, "map": MAP}))
+            register(pid, send)
+            if not quiet:
+                print(f"[+] {name} joined from {plain_ip(addr[0])} "
+                      f"via browser (player {pid})")
+            while True:
+                raw = ws_recv_text(conn, wlock)
+                if raw is None:
+                    break
+                msg = json.loads(raw)
+                if msg.get("t") == "in":
+                    game.enqueue(pid, msg.get("k"))
+        except (OSError, ValueError):
+            pass
+        finally:
+            if pid is not None:
+                unregister(pid)
+            try:
+                conn.close()
+            except OSError:
+                pass
+
+    def accept_loop(srv, handler):
         while True:
             try:
                 conn, addr = srv.accept()
             except OSError:
                 return
-            threading.Thread(target=client_thread, args=(conn, addr),
+            threading.Thread(target=handler, args=(conn, addr),
                              daemon=True).start()
 
-    srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
-    srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
-    srv.bind(("0.0.0.0", port))
-    srv.listen(8)
-    threading.Thread(target=accept_loop, args=(srv,), daemon=True).start()
+    def listener(bind_port, handler):
+        try:                     # dual-stack: IPv4 + IPv6 on one socket
+            srv = socket.socket(socket.AF_INET6, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.setsockopt(socket.IPPROTO_IPV6, socket.IPV6_V6ONLY, 0)
+            srv.bind(("::", bind_port))
+        except OSError:
+            srv = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+            srv.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+            srv.bind(("0.0.0.0", bind_port))
+        srv.listen(8)
+        threading.Thread(target=accept_loop, args=(srv, handler),
+                         daemon=True).start()
+
+    listener(port, client_thread)
+    try:
+        listener(port + 2, ws_client_thread)
+    except OSError:
+        if not quiet:
+            print(f"warning: websocket port {port + 2} busy — browser play off")
     serve_script(port)
     if not quiet:
+        ip = lan_ip()
         print(f"PIXEL TANKS server on port {port}")
-        print(f"Friends on your network join with (nothing to install/copy):\n"
-              f"    {join_hint(lan_ip(), port)}")
+        print(f"Friends join from a terminal:\n    {join_hint(ip, port)}")
+        print(f"Or play in a browser:\n    http://{ip}:{port + 1}")
     if ready:
         ready.set()
 
     while True:
         start = time.time()
-        payload = (game.tick(start) + "\n").encode()
+        payload = game.tick(start)
         with clients_lock:
-            dead = []
-            for pid, conn in clients.items():
-                try:
-                    conn.sendall(payload)
-                except OSError:
-                    dead.append(pid)
+            dead = [pid for pid, send in clients.items()
+                    if _send_failed(send, payload)]
             for pid in dead:
-                conn = clients.pop(pid, None)
-                if conn:
-                    try:
-                        conn.close()
-                    except OSError:
-                        pass
+                clients.pop(pid, None)
         time.sleep(max(0.0, TICK - (time.time() - start)))
+
+
+def _send_failed(send, payload):
+    try:
+        send(payload)
+        return False
+    except OSError:
+        return True
 
 
 # ----------------------------------------------------------------- client ---
@@ -528,7 +721,10 @@ def main():
     ap = argparse.ArgumentParser(description="PIXEL TANKS — LAN terminal tank battle")
     sub = ap.add_subparsers(dest="mode")
 
-    p_host = sub.add_parser("host", help="start server and play")
+    p_web = sub.add_parser("web", help="host and play in the browser (easiest)")
+    p_web.add_argument("--port", type=int, default=PORT)
+
+    p_host = sub.add_parser("host", help="start server and play in the terminal")
     p_host.add_argument("--port", type=int, default=PORT)
     p_host.add_argument("--name", default="host")
 
@@ -557,7 +753,17 @@ def main():
         ap.print_help()
         return
 
-    if args.mode == "serve":
+    if args.mode == "web":
+        import webbrowser
+        url = f"http://127.0.0.1:{args.port + 1}"
+        threading.Timer(1.0, lambda: webbrowser.open(url)).start()
+        print("Opening the game in your browser… keep this window open "
+              "while playing.\nPress Ctrl+C to stop hosting.\n")
+        try:
+            serve(args.port)
+        except KeyboardInterrupt:
+            print("\nserver stopped")
+    elif args.mode == "serve":
         try:
             serve(args.port)
         except KeyboardInterrupt:
