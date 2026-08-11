@@ -48,7 +48,8 @@ python3 tanks.py join HOST_IP --name FriendName
 
 | Key | Action |
 |---|---|
-| W A S D / arrow keys | turn, then move (tap once to turn, hold to drive) |
+| Arrow keys | turn & move — **hold to drive** (arrows don't trigger the macOS accent popup) |
+| W A S D | same, but tap repeatedly (holding letters opens the macOS accent popup) |
 | SPACE | fire |
 | Q | quit |
 
@@ -57,6 +58,21 @@ python3 tanks.py join HOST_IP --name FriendName
 - Every tank has **3 HP** (the hearts in the bottom bar).
 - Each kill = **+1 score**. Destroyed tanks respawn after 3 seconds.
 - Up to 6 players.
+
+## Spells ✨
+
+Spells appear at random spots every few seconds (up to 4 on the map).
+Drive over one to grab it:
+
+| Glyph | Spell | Effect |
+|---|---|---|
+| ↯ | Speed | drive 2× faster for 8s |
+| ✚ | Heal | +1 heart |
+| ◈ | Shield | immune to bullets for 8s (your tank glows) |
+| ✹ | Rapid fire | shoot 3× faster for 8s |
+| Ξ | Triple shot | SPACE fires 3 bullets side by side for 8s |
+
+Active spells show as icons next to your hearts in the bottom bar.
 
 ## Notes
 
